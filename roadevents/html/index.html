@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Roadworks Tablet</title>
+<style>
+  * { box-sizing: border-box; margin:0; padding:0; }
+  body { font-family: 'Segoe UI', Tahoma, Verdana, sans-serif; overflow:hidden; background:transparent; }
+  #tablet-container { position:fixed; inset:0; display:none; background:rgba(0,0,0,0.7); z-index:9999; justify-content:center; align-items:center; }
+  .tablet { width:90%; max-width:1400px; height:85vh; border-radius:16px; overflow:hidden;
+           background: linear-gradient(135deg,#1e3c72 0%,#2a5298 100%); display:flex; flex-direction:column; }
+  .tablet-header { padding:18px 22px; display:flex; justify-content:space-between; align-items:center; background:rgba(0,0,0,0.22); }
+  .tablet-header h1 { color:white; font-size:20px; }
+  .close-btn { width:38px; height:38px; border-radius:50%; border:none; background:rgba(255,59,48,0.95); color:white; font-size:18px; cursor:pointer; }
+  .tablet-content { padding:16px; display:flex; flex-direction:column; gap:14px; flex:1; }
+  .info-bar { display:flex; justify-content:space-between; align-items:center; padding:10px; background:rgba(255,255,255,0.06); color:white; border-radius:8px; }
+  .map-container { position:relative; flex:1; background:rgba(0,0,0,0.18); border-radius:12px; overflow:hidden; cursor:grab; touch-action:none; }
+  .map-viewport { position:absolute; inset:0; overflow:visible; }
+  .map-image { position:absolute; left:0; top:0; width:100%; height:100%; object-fit:contain; transform-origin: 0 0; transition: transform 120ms ease-out; will-change: transform; display:block; user-select:none; -webkit-user-drag:none; }
+  #markers-container { position:absolute; left:0; top:0; width:100%; height:100%; pointer-events:none; transform-origin: 0 0; transition: transform 120ms ease-out; will-change: transform; }
+  .map-marker { position:absolute; width:28px; height:28px; display:flex; align-items:center; justify-content:center; border-radius:50%;
+                 background:rgba(255,59,48,0.95); color:white; font-weight:700; font-size:12px; border:3px solid white;
+                 transform: translate(-50%,-50%); pointer-events: auto; cursor:pointer; box-shadow:0 6px 18px rgba(0,0,0,0.4); }
+  .roadwork-list { background:rgba(255,255,255,0.06); padding:12px; border-radius:10px; color:white; max-height:160px; overflow:auto; }
+  .roadwork-item { display:flex; justify-content:space-between; gap:8px; align-items:center; padding:8px; border-radius:8px; background:rgba(255,255,255,0.02); margin-bottom:7px; }
+  .waypoint-btn { background:rgba(52,199,89,0.95); border:none; color:white; padding:6px 10px; border-radius:6px; cursor:pointer; }
+  .grab-active { cursor:grabbing !important; }
+  /* small UI responsiveness */
+  @media (max-width:720px){ .tablet { width:95%; } .map-image{ object-fit:cover } }
+</style>
+</head>
+<body>
+<div id="tablet-container" aria-hidden="true">
+  <div class="tablet" role="application" aria-label="Roadworks Tablet">
+    <div class="tablet-header">
+      <h1>Roadworks Management</h1>
+      <button id="close-btn" class="close-btn">✕</button>
+    </div>
+
+    <div class="tablet-content">
+      <div class="info-bar">
+        <span id="roadwork-count">0 Active Roadworks</span>
+        <span class="info-text">Scroll to zoom • Left-drag to pan • Click markers to set waypoint</span>
+      </div>
+
+      <div class="map-container" id="map-container" tabindex="0" role="region" aria-label="Map">
+        <div class="map-viewport" id="map-viewport">
+          <img src="GTA_map.png" alt="GTA V map" class="map-image" id="map-image">
+          <div id="markers-container"></div>
+        </div>
+      </div>
+
+      <div class="roadwork-list" id="roadwork-list">
+        <h3 style="margin-bottom:8px;color:white;">Active Roadwork Sites</h3>
+        <div id="roadwork-list-items"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+console.log('[Roadworks] NUI loaded (map v2)');
+
+// ---------- TUNE THESE ----------
+const MAP_BOUNDS = {
+  // approximate GTA V world coordinates that the map image represents
+  // tweak these to line up perfectly with your chosen map image
+  minX: -3700,
+  maxX: 4500,
+  minY: -4600,
+  maxY: 8000
+};
+
+// calibration offsets (in percent) to nudge markers
+const calibrationOffset = { offsetXPercent: -0.5, offsetYPercent: 0.3 };
+const MIN_ZOOM = 0.5, MAX_ZOOM = 3.0, ZOOM_STEP = 0.0015;
+// -------------------------------
+
+const mapContainer = document.getElementById('map-container');
+const mapViewport = document.getElementById('map-viewport');
+const mapImage = document.getElementById('map-image');
+const markersContainer = document.getElementById('markers-container');
+
+let zoom = 1;
+let offsetX = 0; // pixels
+let offsetY = 0; // pixels
+
+// dragging state
+let dragging = false;
+let dragStart = { x: 0, y: 0 };
+let lastPointer = { x: 0, y: 0 };
+
+// pointer-to-world helpers
+function clamp(v, a, b){ return Math.max(a, Math.min(b, v)); }
+
+// convert game world coordinates to percentages (0..100)
+function gameToPercent(x, y) {
+  const px = ((x - MAP_BOUNDS.minX) / (MAP_BOUNDS.maxX - MAP_BOUNDS.minX)) * 100;
+  const py = ((MAP_BOUNDS.maxY - y) / (MAP_BOUNDS.maxY - MAP_BOUNDS.minY)) * 100;
+  // apply small manual calibration in percent
+  return { x: px + calibrationOffset.offsetXPercent, y: py + calibrationOffset.offsetYPercent };
+}
+
+// set transform for image + markers
+function applyTransform() {
+  const t = `translate(${offsetX}px, ${offsetY}px) scale(${zoom})`;
+  mapImage.style.transform = t;
+  markersContainer.style.transform = t;
+}
+
+// zoom to cursor
+function zoomAt(clientX, clientY, delta) {
+  const rect = mapViewport.getBoundingClientRect();
+  const cx = clientX - rect.left;
+  const cy = clientY - rect.top;
+
+  const oldZoom = zoom;
+  zoom = clamp(zoom + delta * -ZOOM_STEP, MIN_ZOOM, MAX_ZOOM);
+
+  const worldX = (cx - offsetX) / oldZoom;
+  const worldY = (cy - offsetY) / oldZoom;
+
+  offsetX = cx - worldX * zoom;
+  offsetY = cy - worldY * zoom;
+
+  applyTransform();
+}
+
+// create and position a marker element
+function createMarkerElement(roadwork) {
+  const percent = gameToPercent(roadwork.x, roadwork.y);
+  const el = document.createElement('div');
+  el.className = 'map-marker';
+  el.textContent = roadwork.id;
+  // position using percent
+  el.style.left = percent.x + '%';
+  el.style.top = percent.y + '%';
+  el.title = `Roadwork #${roadwork.id}`;
+  // when clicking marker, call setWaypoint
+  el.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    setWaypoint(roadwork);
+  });
+  markersContainer.appendChild(el);
+  return el;
+}
+
+// NUI messaging handlers
+function openTablet(roadworks) {
+  document.getElementById('tablet-container').style.display = 'flex';
+  document.getElementById('roadwork-count').textContent = `${roadworks.length} Active Roadwork${roadworks.length !== 1 ? 's' : ''}`;
+  // clear
+  markersContainer.innerHTML = '';
+  document.getElementById('roadwork-list-items').innerHTML = '';
+  // create markers/list
+  roadworks.forEach(rw => {
+    createMarkerElement(rw);
+    const item = document.createElement('div');
+    item.className = 'roadwork-item';
+    item.innerHTML = `<span>Roadwork #${rw.id} — X:${Math.round(rw.x)} Y:${Math.round(rw.y)}</span>`;
+    const btn = document.createElement('button');
+    btn.className = 'waypoint-btn';
+    btn.textContent = 'Set Waypoint';
+    btn.onclick = () => setWaypoint(rw);
+    item.appendChild(btn);
+    document.getElementById('roadwork-list-items').appendChild(item);
+  });
+  // reset viewport transform
+  resetView();
+}
+
+function closeTablet() {
+  document.getElementById('tablet-container').style.display = 'none';
+  // notify client to release focus
+  fetch(`https://${GetParentResourceName()}/closeTablet`, { method: 'POST' }).catch(()=>{});
+}
+
+// send waypoint to client
+function setWaypoint(roadwork) {
+  fetch(`https://${GetParentResourceName()}/setWaypoint`, {
+    method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({ id: roadwork.id, x: roadwork.x, y: roadwork.y })
+  }).catch(()=>{});
+}
+
+// reset zoom/pan to defaults
+function resetView() {
+  zoom = 1;
+  offsetX = 0;
+  offsetY = 0;
+  applyTransform();
+}
+
+// --------- Events: wheel -> zoom, drag -> pan ----------
+mapViewport.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  const delta = e.deltaY;
+  zoomAt(e.clientX, e.clientY, delta);
+}, { passive: false });
+
+// pointer drag (mouse + touch unified)
+mapViewport.addEventListener('pointerdown', (e) => {
+  // left button only
+  if (e.button !== 0) return;
+  dragging = true;
+  dragStart.x = e.clientX;
+  dragStart.y = e.clientY;
+  lastPointer.x = e.clientX;
+  lastPointer.y = e.clientY;
+  mapContainer.classList.add('grab-active');
+  mapViewport.setPointerCapture(e.pointerId);
+});
+
+mapViewport.addEventListener('pointermove', (e) => {
+  if (!dragging) return;
+  const dx = e.clientX - lastPointer.x;
+  const dy = e.clientY - lastPointer.y;
+  lastPointer.x = e.clientX;
+  lastPointer.y = e.clientY;
+  offsetX += dx;
+  offsetY += dy;
+  applyTransform();
+});
+
+mapViewport.addEventListener('pointerup', (e) => {
+  dragging = false;
+  mapContainer.classList.remove('grab-active');
+  try { mapViewport.releasePointerCapture(e.pointerId); } catch(_) {}
+});
+
+mapViewport.addEventListener('pointercancel', () => {
+  dragging = false;
+  mapContainer.classList.remove('grab-active');
+});
+
+// keyboard shortcuts for quick calibration while testing
+document.addEventListener('keydown', (e) => {
+  // R = reset view
+  if (e.key === 'r' || e.key === 'R') resetView();
+});
+
+// NUI message listener
+window.addEventListener('message', (event) => {
+  if (!event.data) return;
+  if (event.data.action === 'openTablet') {
+    openTablet(event.data.roadworks || []);
+  }
+});
+
+// close button
+document.getElementById('close-btn').addEventListener('click', () => {
+  closeTablet();
+});
+
+// simple helper: returns resource name for fetch URLs
+function GetParentResourceName() {
+  const urlParams = new URLSearchParams(window.location.search);
+  return urlParams.get('resource') || 'roadevents';
+}
+
+// initial transform
+applyTransform();
+
+// Touch: basic pinch-to-zoom support
+let lastTouchDist = null;
+mapViewport.addEventListener('touchstart', (e) => {
+  if (e.touches && e.touches.length === 2) {
+    const a = e.touches[0], b = e.touches[1];
+    lastTouchDist = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+  }
+}, { passive: false });
+
+mapViewport.addEventListener('touchmove', (e) => {
+  if (e.touches && e.touches.length === 2) {
+    const a = e.touches[0], b = e.touches[1];
+    const dist = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+    if (lastTouchDist != null) {
+      const delta = lastTouchDist - dist;
+      // center on midpoint
+      const midX = (a.clientX + b.clientX) / 2;
+      const midY = (a.clientY + b.clientY) / 2;
+      zoomAt(midX, midY, delta);
+    }
+    lastTouchDist = dist;
+  } else if (e.touches && e.touches.length === 1 && dragging) {
+    // single finger pan already handled by pointer events
+  }
+}, { passive: false });
+
+mapViewport.addEventListener('touchend', (e) => {
+  if (!e.touches || e.touches.length < 2) lastTouchDist = null;
+});
+
+console.log('[Roadworks] Map system initialized. Use R to reset view. Tweak MAP_BOUNDS/calibrationOffset at top to align perfectly.');
+</script>
+</body>
+</html>
